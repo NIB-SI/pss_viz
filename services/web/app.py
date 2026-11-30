@@ -1,137 +1,113 @@
+'''
+The PSS Explorer: a page for searching and drawing the PSS reaction graph. The graph comes live from the
+main SKM web app's API (/api/pss/graph, pss-export's graph queries on the database); this app forwards the
+browser's cookie, so members see all reactions and visitors the public ones, as everywhere on SKM, and
+turns the answers into vis.js networks (utils.graph2json).
+'''
 import os
-import json
-import itertools
-import networkx as nx
 
-from flask import Flask, flash, g, redirect, render_template, request, session
-from flask import Blueprint
-
-import redis
-
-from flask_cors import CORS, cross_origin
+import requests
+from flask import Blueprint, Flask, jsonify, render_template, request
 
 try:
     from . import utils
 except ImportError:
     import utils
 
-PSS_URL = "http://web:5000/downloads/pss/pss-pssviz.json"
-BASEDIR = os.path.dirname(__file__)
+# the main web app (inside the compose network)
+SKM_WEB_URL = os.environ.get('SKM_WEB_URL', 'http://web:5000').rstrip('/')
+API_TIMEOUT = (2, 15)     # seconds: connect, read (the API itself stops a query after 10 s)
+
+bp = Blueprint('bp', __name__, url_prefix='/biomine', static_folder='static/')
 
 
-from flask_session import Session
-sess = Session()
-
-class PSS(object):
-    """docstring for PSS"""
-    def __init__(self):
-        self.load()
-
-    def load(self, headers={}):
-        # backup: the local copy (data/PSS-reactions.json), when PSS_URL can't be read
-        self._n, self._e, self._graph, self.backup = utils.parseJSON(
-             url=PSS_URL,
-             path=os.path.join(BASEDIR, 'data/PSS-reactions.json'),
-             headers=headers)
-        self.full_json = utils.graph2json(self._n, self._e, self._graph)
-        self.node_search_data = utils.get_autocomplete_node_data(self._graph)
-
-# make global, update local
-pss = PSS()
-
-bp = Blueprint('bp', __name__,
-               url_prefix='/biomine',
-               static_folder='static/')
-
-@bp.route('/get_node_data', methods=['GET', 'POST'])
-def node_data():
-    return pss.node_search_data
-
-@bp.route('/get_network', methods=['GET', 'POST'])
-def draw_network():
-    return pss.full_json
+class APIError(Exception):
+    def __init__(self, message, status=502):
+        super().__init__(message)
+        self.message, self.status = message, status
 
 
-@bp.route('/search', methods=['GET', 'POST'])
+def api(path, params):
+    ''' GET /api/pss/graph/<path> of the web app, as the browser (its cookie: its login) '''
+    try:
+        response = requests.get(f'{SKM_WEB_URL}/api/pss/graph/{path}', params=params, timeout=API_TIMEOUT,
+                                headers={'Cookie': request.headers.get('Cookie', '')})
+    except requests.RequestException:
+        raise APIError('PSS is not reachable at the moment; please try again later.', 503)
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    if not response.ok:
+        status = response.status_code if response.status_code in (400, 503) else 502
+        raise APIError(data.get('message') or 'PSS could not answer this search.', status)
+    return data
+
+
+@bp.errorhandler(APIError)
+def api_error(e):
+    return jsonify({'error': e.message}), e.status
+
+
+def query_data():
+    data = request.get_json(silent=True) or {}
+    nodes = data.get('nodes')
+    if not isinstance(nodes, list) or not nodes or not all(isinstance(n, str) for n in nodes):
+        raise APIError('Invalid query data', 400)
+    return data, nodes
+
+
+@bp.route('/search', methods=['POST'])
 def search():
-    try:
-        data = request.get_json(force=False)
-        query_nodes = set(data.get('nodes'))
-        directed_search = data.get('directed_search')
-        force_neighbourhood = data.get('force_neighbourhood', False)
-
-    except Exception as e:
-        return {'error': 'Invalid query data'}
-
-    ignoreDirection = not directed_search
-
-    if force_neighbourhood:
-        # force a neighbourhood search
-        search_type = "neighbourhood"
-    else:
-        # let the search type be determined by the query
-        search_type = None
-
-    subgraph = utils.extract_query(pss._graph, query_nodes, ignoreDirection=ignoreDirection, search_type=search_type)
-    return utils.graph2json(pss._n, pss._e, subgraph, query_nodes=query_nodes)
+    ''' {"nodes": [...], "directed_search": bool, "force_neighbourhood": bool}: one node's neighbourhood, or
+    the shortest paths between several (force_neighbourhood: their neighbourhood) '''
+    data, nodes = query_data()
+    result = api('search', {'id': nodes, 'directed': 'true' if data.get('directed_search') else 'false',
+                            'mode': 'neighbourhood' if data.get('force_neighbourhood') else 'auto'})
+    return utils.graph2json(result)
 
 
-@bp.route('/expand', methods=['GET', 'POST'])
+@bp.route('/expand', methods=['POST'])
 def expand():
-    try:
-        data = request.get_json(force=False)
-        query_nodes = set(data.get('nodes'))
-    except Exception as e:
-        return {'error': 'Invalid query data'}
-
-    # potential edges are on the second level and may link to the existing graph
-    subgraph, potentialEdges = utils.expand_nodes(pss._graph, list(query_nodes))
-
-    # write potential edges in JSON
-    elist = [utils.edge_data(fr, to, attrs) for fr, to, attrs in potentialEdges]
-
-    json_data = utils.graph2json(pss._n, pss._e, subgraph)
-    json_data['network']['potential_edges'] = elist
+    ''' {"nodes": [id]}: a reaction with its participants, an entity with its reactions and theirs '''
+    _, nodes = query_data()
+    json_data = utils.graph2json(api('expand', {'id': nodes[0]}))
+    json_data['network']['potential_edges'] = []      # (all edges between the nodes are in 'edges')
     return json_data
 
+
+@bp.route('/autocomplete')
+def autocomplete():
+    ''' ?q=: the nodes matching the text, for the search box '''
+    text = request.args.get('q', '').strip()
+    if len(text) < 2:
+        return {'node_data': []}
+    result = api('autocomplete', {'q': text, 'limit': request.args.get('limit', 50)})
+    return {'node_data': [utils.autocomplete_row(row) for row in result.get('elements', [])]}
+
+
 @bp.route('/')
-@cross_origin()
 def main():
-    logged_in = '_user_id' in session
+    return render_template('index.html', logged_in=member())
 
-    # Forward the browser's own session cookie on this server-to-server call
-    # so skm-web can authenticate the request the normal way (current_user),
-    # instead of relaying a self-reported user id via a custom header.
-    headers = {'Cookie': request.headers.get('Cookie', '')}
 
-    # refresh pss
-    pss.load(headers=headers)
+def member():
+    ''' whether the browser is logged in to SKM (the API's access level), for the visitor/member badge '''
+    try:
+        return api('access', {}).get('access') == 'restricted'
+    except APIError:
+        return False
 
-    return render_template('index.html', logged_in=logged_in, backup=pss.backup, pss_url=PSS_URL)
 
 def create_app(test_config=None):
-    # create and configure the app
     app = Flask(__name__, instance_relative_config=True)
     # web analytics: the Umami instance of skm.nib.si (no tag without a website id)
     app.config['UMAMI_SCRIPT_URL'] = os.environ.get('UMAMI_SCRIPT_URL', 'https://skm.nib.si/analytics/script.js')
     app.config['UMAMI_WEBSITE_ID'] = os.environ.get('UMAMI_WEBSITE_ID', '')
-    CORS(app)
-
-    rport = 6379
-    rs = redis.Redis(host='redis', port=rport, password=os.environ.get('REDIS_PASSWORD') or None)
-    try:
-        rs.ping()
-        print("Redis is running!")
-    except redis.exceptions.ConnectionError:
-        print(f'Warning: Redis is not running on port {rport}. Not using this setting.')
-    else:
-        app.config.from_mapping(
-            # Flask Session settings
-            SESSION_TYPE = 'redis',
-            SESSION_REDIS = rs,
-        )
-        sess.init_app(app)
+    if test_config:
+        app.config.update(test_config)
     app.register_blueprint(bp)
     return app
+
 
 app = create_app()

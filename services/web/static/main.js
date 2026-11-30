@@ -34,9 +34,10 @@ var netviz = {
     newEdges: undefined
 };
 
-// var network = null;
-var node_search_data = null;
-var node_search_data_dict = null;
+// the nodes the search box has offered (from /biomine/autocomplete), by id
+var node_search_data_dict = {};
+// the search box's matches per text typed: id -> rank (0: the server's best match)
+var matches_by_query = {};
 var select = null;
 
 format.extend (String.prototype, {});
@@ -85,12 +86,26 @@ const OTHER_LINK_URLS = {'aracyc': 'https://pmn.plantcyc.org/ARA/new-image?objec
 function externalLinkUrl(source, identifier, link) {
     const prefix = source.toLowerCase();
     if (IDENTIFIERS_ORG_PREFIXES.has(prefix)) {
-        return 'https://identifiers.org/{}'.format(link);
+        return 'https://identifiers.org/{}'.format(encodeURI(link));
     }
     if (prefix in OTHER_LINK_URLS) {
         return OTHER_LINK_URLS[prefix].format(encodeURIComponent(identifier));
     }
     return null;
+}
+
+// the server's message (e.g. "the search took too long"), or a default one
+function serverError(jqXhr, otherwise) {
+    return (jqXhr.responseJSON && jqXhr.responseJSON.error) || otherwise;
+}
+
+// a node of the search box (from /biomine/autocomplete) by its reaction_id, functional_cluster_id or name
+function resolveNode(key, value) {
+    return $.getJSON('/biomine/autocomplete', {q: value, limit: 100}).then(function(data) {
+        return data.node_data.find(function(node) {
+            return key == 'node' ? node.id == value : node[key] == value;
+        }) || null;
+    }, function() { return null; });
 }
 
 function parseExternalLink(s) {
@@ -107,23 +122,6 @@ $(window).resize(function() {
 
 $( document ).ready(function() {
 
-    $.ajax({
-      url: "/biomine/get_node_data",
-      async: false,
-      dataType: 'json',
-      type: "POST",
-      contentType: 'application/json; charset=utf-8',
-      processData: false,
-      success: function( data, textStatus, jQxhr ){
-          // console.log(data.node_data);
-          node_search_data = data.node_data;
-          node_search_data_dict = Object.assign({}, ...node_search_data.map((x) => ({[x.id]: x})));
-      },
-      error: function( jqXhr, textStatus, errorThrown ){
-          alert('Server error while loading node data.');
-      }
-    });
-
     $('#add2selected').click(function(){
         var selected_values = select[0].selectize.getValue();
         var maxlen = 30;
@@ -131,13 +129,13 @@ $( document ).ready(function() {
         selected_values.forEach(function (item, index) {
             let node = node_search_data_dict[item];
 
-            let title = node.label;
-            let node_name = '<small><strong>Name: </strong>{}</small>'.format(v.truncate(node.name, maxlen));
-            let functional_cluster_id = node.functional_cluster_id.length>0 ? '<small><strong>FC identifier: </strong>{}</small>'.format(node.functional_cluster_id) : "";
-            let description = node.description.length>0 ? '<small><strong>Description: </strong>{}</small>'.format(node.description) : "";
-            let evidence = node.evidence_sentence.length>0 ? '<small><strong>Evidence: </strong>{}</small>'.format(v.truncate(node.evidence_sentence, 100)) : "";
-            let synonyms = node.synonyms.length>0 ? '<small><strong>Synonyms: </strong>{}</small>'.format(node.synonyms) : "";
-            let node_id = '<div style="font-size:0px;" class="node_id">{}</div>'.format(node.id);
+            let title = escapeHtml(node.label);
+            let node_name = '<small><strong>Name: </strong>{}</small>'.format(escapeHtml(v.truncate(node.name, maxlen)));
+            let functional_cluster_id = node.functional_cluster_id.length>0 ? '<small><strong>FC identifier: </strong>{}</small>'.format(escapeHtml(node.functional_cluster_id)) : "";
+            let description = node.description.length>0 ? '<small><strong>Description: </strong>{}</small>'.format(escapeHtml(node.description)) : "";
+            let evidence = node.evidence_sentence.length>0 ? '<small><strong>Evidence: </strong>{}</small>'.format(escapeHtml(v.truncate(node.evidence_sentence, 100))) : "";
+            let synonyms = node.synonyms.length>0 ? '<small><strong>Synonyms: </strong>{}</small>'.format(escapeHtml(node.synonyms)) : "";
+            let node_id = '<div style="font-size:0px;" class="node_id">{}</div>'.format(escapeHtml(node.id));
             let list_item = '<a href="#" class="list-group-item list-group-item-action">\
                 <div class="d-flex w-100 justify-content-between">\
                 <h5 class="mb-1">{}</h5>\
@@ -165,14 +163,41 @@ $( document ).ready(function() {
     });
 
     select = $('#queryInput').selectize({
-        options: node_search_data,
+        options: [],
         maxItems: null,
         closeAfterSelect: true,
         valueField: "id",
         labelField: "name",
-        sortField: "name",
-        searchField: ['name', 'synonyms', 'genes', 'description', 'evidence_sentence', 'functional_cluster_id', 'external_links'],
+        searchField: ['name'],
         highlight: false,
+        // the matches come from the server (PSS, live), best first: only those of the text typed, as they are
+        loadThrottle: 300,
+        score: function(query) {
+            // the server's ranking: its first match scores 1, the next 1/2, ...; other options are hidden
+            const ranks = matches_by_query[query] || new Map();
+            return function(item) {
+                const rank = ranks.get(item.id);
+                return rank === undefined ? 0 : 1 / (1 + rank);
+            };
+        },
+        sortField: [{field: '$score', direction: 'desc'}],
+        load: function(query, callback) {
+            const box = this;
+            if (query.trim().length < 2) {
+                return callback();
+            }
+            $.getJSON('/biomine/autocomplete', {q: query}).done(function(data) {
+                data.node_data.forEach(function(node) {
+                    node_search_data_dict[node.id] = node;
+                    if (node.id in box.options) {
+                        box.updateOption(node.id, node);    // (e.g. the gene ids matching this text)
+                    }
+                });
+                matches_by_query[query] = new Map(data.node_data.map((node, i) => [node.id, i]));
+                box.lastQuery = null;      // (selectize keeps the results per text: search again)
+                callback(data.node_data);
+            }).fail(function() { callback(); });
+        },
         render: {
         //   item: function (item, escape) {
         //     return "<div>" + (item.name ? '<span class="name">' + escape(item.name) + "</span>" : "") + (item.description ? '<span class="email">' + escape(item.email) + "</span>" : "") + "</div>";
@@ -180,15 +205,14 @@ $( document ).ready(function() {
           option: function (item, escape) {
             let maxlen = 50;
             let name = '<span class="name"> {} </span>'.format(v.truncate(escape(item.name), maxlen));
-            let functional_cluster_id = item.functional_cluster_id.length>0 ? '<span class="caption"> <strong>fc identifier:</strong> {} </span>'.format(item.functional_cluster_id) : "";
+            let functional_cluster_id = item.functional_cluster_id.length>0 ? '<span class="caption"> <strong>fc identifier:</strong> {} </span>'.format(escape(item.functional_cluster_id)) : "";
             let description = item.description.length>0 ? '<span class="caption"> <strong>description:</strong> {} </span>'.format(v.truncate(escape(item.description), maxlen - 'description:'.length)) : "";
             let synonyms = item.synonyms.length>0 ? '<span class="caption"> <strong>synonyms:</strong> {} </span>'.format(v.truncate(escape(item.synonyms), maxlen - 'synonyms:'.length)) : "";
             let evidence_sentence = item.evidence_sentence.length>0 ? '<span class="caption"> <strong>evidence:</strong> {} </span>'.format(v.truncate(escape(item.evidence_sentence), maxlen - 'evidence:'.length)) : "";
             let links = item.external_links.split(', ').filter(x => x && !x.startsWith('other:')).join(', ');
             let external_links = links.length>0 ? '<span class="caption"> <strong>external links:</strong> {} </span>'.format(v.truncate(escape(links), maxlen - 'external links:'.length)) : "";
             // the cluster's gene ids that match the query (searching by gene id)
-            let query = (this.lastQuery || '').trim().toUpperCase();
-            let matching = query.length > 2 ? (item.genes || '').split(' ').filter(g => g.toUpperCase().includes(query)) : [];
+            let matching = item.genes || [];
             let genes = matching.length>0 ? '<span class="caption"> <strong>gene:</strong> {} </span>'.format(escape(v.truncate(matching.join(', '), maxlen - 'gene:'.length))) : "";
             return '<div>\
             {}\
@@ -224,13 +248,20 @@ $( document ).ready(function() {
             "force_neighbourhood":force_neighbourhood
           }),
           success: function( data, textStatus, jQxhr ){
-              // console.log(data);
               drawNetwork(data);
-              // console.log(data.network);
-              // $('#response pre').html( JSON.stringify( data ) );
+              let notes = [];
+              if (data.missing && data.missing.length) {
+                  notes.push('Not found: ' + data.missing.map(escapeHtml).join(', '));
+              }
+              if (data.truncated) {
+                  notes.push('The result is too large: only part of it is shown. Try fewer nodes, or a search without "Force a neighbourhood search".');
+              }
+              if (notes.length) {
+                  vex.dialog.alert({unsafeMessage: notes.join('<br><br>')});
+              }
           },
           error: function( jqXhr, textStatus, errorThrown ){
-              alert('Server error while loading the network.');
+              vex.dialog.alert(serverError(jqXhr, 'Server error while loading the network.'));
           }
         });
 
@@ -244,35 +275,17 @@ $( document ).ready(function() {
             addQueryParam("force_neighbourhood", force_neighbourhood)
         }
         $('.node_id').toArray().map(x => $(x).text()).forEach((item, i) => {
-            let node = node_search_data_dict[item];
-            console.log(node)
-            if (("functional_cluster_id" in node) && (node.functional_cluster_id !=='')){
-                console.log("functional_cluster_id", node)
+            let node = node_search_data_dict[item] || {id: item};
+            if (node.functional_cluster_id){
                 addQueryParam("functional_cluster_id", node.functional_cluster_id)
-            } else if (("reaction_id" in node) && (node.reaction_id !=='')){
-                console.log("reaction_id", node)
+            } else if (node.reaction_id){
                 addQueryParam("reaction_id", node.reaction_id)
+            } else {
+                addQueryParam("node", node.id)
             }
         })
     });
 
-
-    $('#draw_complete_network_button').click(function(){
-        $.ajax({
-          url: "/biomine/get_network",
-          dataType: 'json',
-          type: "GET",
-          contentType: 'application/json; charset=utf-8',
-          success: function( data, textStatus, jQxhr ){
-              drawNetwork(data);
-              // console.log(data.network);
-              // $('#response pre').html( JSON.stringify( data ) );
-          },
-          error: function( jqXhr, textStatus, errorThrown ){
-              alert('Server error while loading the network.');
-          }
-        });
-    });
 
     $("#showTooltipsCbox").change(function() {
         if (netviz.network) {
@@ -301,14 +314,6 @@ $( document ).ready(function() {
     // create network based on URL parameters
     urlParams = new URLSearchParams(window.location.search);
 
-    var reaction_list = urlParams.getAll('reaction_id');
-    var reaction_list = reaction_list.filter(function(v){return v!==''});
-    console.log(reaction_list);
-
-    var functional_cluster_list = urlParams.getAll('functional_cluster_id');
-    var functional_cluster_list = functional_cluster_list.filter(function(v){return v!==''});
-    console.log(functional_cluster_list);
-
     var directed_search = urlParams.get('directed_search')
     if (directed_search){
         $( "#directed_search" ).prop( "checked", true );
@@ -319,45 +324,24 @@ $( document ).ready(function() {
         $( "#force_neighbourhood" ).prop( "checked", true );
     }
 
-    if(reaction_list.length>0){
-        for (var i = reaction_list.length - 1; i >= 0; i--) {
-            rx = reaction_list[i]
-
-            var j = -1
-            for (let x of node_search_data) {
-               if (x.name == rx){
-                j = x.id;
-                break;
-               }
+    // reaction_id=, functional_cluster_id= and node= (a name): to the query, then search
+    var wanted = [];
+    ['reaction_id', 'functional_cluster_id', 'node'].forEach(function(key) {
+        urlParams.getAll(key).filter(x => x !== '').forEach(x => wanted.push([key, x]));
+    });
+    Promise.all(wanted.map(([key, value]) => resolveNode(key, value))).then(function(nodes) {
+        nodes.forEach(function(node, i) {
+            if (node == null) {
+                vex.dialog.alert(wanted[i][1] + ' is not a valid ' + wanted[i][0]);
+                return;
             }
-            if (j == -1){
-                alert(rx + ' is not a valid reaction_id' )
-            } else {
-                select[0].selectize.addItem(j);
-                $('#add2selected').click()
-            }
-        }
-    }
-    if(functional_cluster_list.length>0){
-        for (var i = functional_cluster_list.length - 1; i >= 0; i--) {
-            fc = functional_cluster_list[i]
-
-            var j = -1
-            for (let x of node_search_data) {
-               if (x.functional_cluster_id == fc){
-                j = x.id;
-                break;
-               }
-            }
-            if (j == -1){
-                alert(fc + ' is not a valid functional_cluster_id' )
-            } else {
-                select[0].selectize.addItem(j);
-                $('#add2selected').click()
-            }
-        }
-    }
-    $('#searchButton').click();
+            node_search_data_dict[node.id] = node;
+            select[0].selectize.addOption(node);
+            select[0].selectize.addItem(node.id);
+            $('#add2selected').click();
+        });
+        $('#searchButton').click();
+    });
 
     $('#saveAsDropdown a').click(function(){
         if ($(this).attr('href') == '#nodes') {
@@ -465,16 +449,18 @@ function postprocess_node(item, groups) {
                   <tbody>';
     let footer = '</tbody>\
                   </table>';
-    let data = [['Name', v.truncate(item.name, 30)],
-                ['Type', item.type],
-                ['Reaction type', item.reaction_type],
-                ['FunctionalCluster id', item.functional_cluster_id],
-                ['Description', v.truncate(item.description, maxlen)],
-                ['Synonyms', v.truncate(item.synonyms, maxlen)],
-                ['Evidence', v.truncate(item.evidence_sentence, maxlen)],
-                ['Mechanism', item.reaction_mechanism],
-                ['Effect', item.reaction_effect],
-                ['Pathway', item.pathway],
+    // values are HTML: data escaped
+    let e = (s) => escapeHtml(s == null ? '' : s);
+    let data = [['Name', e(v.truncate(item.name, 30))],
+                ['Type', e(item.type)],
+                ['Reaction type', e(item.reaction_type)],
+                ['FunctionalCluster id', e(item.functional_cluster_id)],
+                ['Description', e(v.truncate(item.description, maxlen))],
+                ['Synonyms', e(v.truncate(item.synonyms.join(', '), maxlen))],
+                ['Evidence', e(v.truncate(item.evidence_sentence, maxlen))],
+                ['Mechanism', e(item.reaction_mechanism)],
+                ['Effect', e(item.reaction_effect)],
+                ['Pathway', e(item.pathway)],
                 ['MapMan', mapmanHtml(item.mapman)]
     ]
 
@@ -533,11 +519,12 @@ function postprocess_node(item, groups) {
             if (title.length > title_length) {
                 title = truncateString(title, title_length);
             }
+            title = escapeHtml(title);
             let url = x[1];
             if (url == null || url == undefined) {
                 s = '<a class="btn btn-outline-success disabled btn-sm btn-text">{}</a>'.format(title);
             } else {
-                s = '<a target="_blank" class="btn btn-success btn-sm btn-text" href="{}">{}</a>'.format(url, title);
+                s = '<a target="_blank" rel="noopener" class="btn btn-success btn-sm btn-text" href="{}">{}</a>'.format(escapeHtml(url), title);
             }
             return s;
         });
@@ -578,7 +565,7 @@ function postprocess_node(item, groups) {
             ' stroke-width="' + stroke_width + '"' +
             ' cx="75" cy="50" r="50"/>' +
             '<text x="50%" y="50%" text-anchor="middle" font-family="arial" font-size="24" dominant-baseline="middle">' +
-            item.label +
+            escapeHtml(item.label) +
             '</text>' +
 
 
@@ -628,7 +615,7 @@ function renderNodeContextMenu(data) {
                 let content = values.map(v => `<div class="line">${v}</div>`).join('');
 
                 html += `
-                    <div class="key">${item[0]}</div>
+                    <div class="key">${escapeHtml(item[0])}</div>
                     <div class="value">
                         <div class="collapsible">
                             <div class="collapsible-header">
@@ -643,7 +630,7 @@ function renderNodeContextMenu(data) {
             } else {
                 // IMPORTANT: render as-is (no splitting!)
                 html += `
-                    <div class="key">${item[0]}</div>
+                    <div class="key">${escapeHtml(item[0])}</div>
                     <div class="value">${item[1]}</div>
                 `;
             }
@@ -671,18 +658,19 @@ function renderNodeHoverTooltip(data) {
             value = value.replace(/\s+/g, ' ').trim();
         }
 
-        // strip HTML (important for hover performance + safety)
-        value = value
-            .replace(/<[^>]*>/g, '')   // remove tags
-            .slice(0, 120);            // truncate for hover
+        // as text (the value is HTML: tags removed, entities decoded), then escaped
+        const div = document.createElement('div');
+        div.innerHTML = value;
+        value = div.textContent.slice(0, 120);
 
         if (key.endsWith("_homologues")) {
             value = `${value.split(',').length} entries: ${value}`;
         }
+        value = escapeHtml(value);
 
         html += `
             <div class="hover_row">
-                <span class="hover_key">${key}</span>
+                <span class="hover_key">${escapeHtml(key)}</span>
                 <span class="hover_value">${value}</span>
             </div>
         `;
@@ -797,7 +785,7 @@ function expandNode(nid) {
       data: JSON.stringify({'nodes': [nid]}),
       success: function( data, textStatus, jQxhr ){
           if (data.error) {
-              vex.dialog.alert('Server error when expanding the node. Please report the incident.')
+              vex.dialog.alert(data.error);
           }
           else {
               let newCounter = 0
@@ -833,7 +821,7 @@ function expandNode(nid) {
           }
       },
       error: function( jqXhr, textStatus, errorThrown ){
-          alert('Server error while loading node data.');
+          vex.dialog.alert(serverError(jqXhr, 'Server error while expanding the node.'));
       }
     });
 }
