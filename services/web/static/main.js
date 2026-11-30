@@ -36,7 +36,7 @@ var netviz = {
 
 // the nodes the search box has offered (from /biomine/autocomplete), by id
 var node_search_data_dict = {};
-// the search box's matches per text typed
+// the search box's matches per text typed: id -> rank (0: the server's best match)
 var matches_by_query = {};
 var select = null;
 
@@ -173,9 +173,14 @@ $( document ).ready(function() {
         // the matches come from the server (PSS, live), best first: only those of the text typed, as they are
         loadThrottle: 300,
         score: function(query) {
-            const ids = matches_by_query[query] || new Set();
-            return function(item) { return ids.has(item.id) ? 1 : 0; };
+            // the server's ranking: its first match scores 1, the next 1/2, ...; other options are hidden
+            const ranks = matches_by_query[query] || new Map();
+            return function(item) {
+                const rank = ranks.get(item.id);
+                return rank === undefined ? 0 : 1 / (1 + rank);
+            };
         },
+        sortField: [{field: '$score', direction: 'desc'}],
         load: function(query, callback) {
             const box = this;
             if (query.trim().length < 2) {
@@ -188,7 +193,7 @@ $( document ).ready(function() {
                         box.updateOption(node.id, node);    // (e.g. the gene ids matching this text)
                     }
                 });
-                matches_by_query[query] = new Set(data.node_data.map(node => node.id));
+                matches_by_query[query] = new Map(data.node_data.map((node, i) => [node.id, i]));
                 box.lastQuery = null;      // (selectize keeps the results per text: search again)
                 callback(data.node_data);
             }).fail(function() { callback(); });
